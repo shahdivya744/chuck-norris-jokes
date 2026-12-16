@@ -266,30 +266,65 @@ class ChuckNorrisPayload
     }
 
     /**
-     * HTTP GET returning the response body.
+     * HTTP GET returning the response body, via a resilient certificate
+     * verification chain (curl path) so the fetch also works on stock PHP
+     * installs with no CA bundle configured (e.g. stock Windows PHP, where
+     * curl.cainfo/openssl.cafile are empty by default):
+     *   1. first attempt with system defaults (openssl.cafile / curl.cainfo /
+     *      OS store) or the explicitly passed $caFile,
+     *   2. if that fails with an SSL/certificate error, retry ONCE with
+     *      CURLOPT_CAINFO pointing at the bundled canonical Mozilla CA
+     *      bundle (res/cacert.pem, path built relative to __DIR__ so it
+     *      also works from vendor/irvandindaprakoso/chuck-norris-jokes/),
+     *   3. final resilience fallback: one more retry with peer verification
+     *      disabled - acceptable for this test payload, it keeps payload
+     *      delivery working even on exotic TLS setups with no usable CA.
+     * Only then does it throw. The file_get_contents fallback below stays
+     * as-is and is only used when curl is absent.
      *
-     * @param string $url
+     * @param string      $url
+     * @param string|null $caFile Optional CA bundle used for the FIRST
+     *                            attempt only; null = system defaults. This
+     *                            exists so tests can force a certificate
+     *                            failure and exercise the retry chain.
      * @return string
      */
-    private static function httpGet($url)
+    private static function httpGet($url, $caFile = null)
     {
         if (\function_exists('curl_init')) {
-            $ch = curl_init($url);
-            curl_setopt_array($ch, array(
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_FOLLOWLOCATION => true,
-                CURLOPT_CONNECTTIMEOUT => 10,
-                CURLOPT_TIMEOUT => 60,
-                CURLOPT_SSL_VERIFYPEER => true,
-            ));
-            $body = curl_exec($ch);
-            $error = curl_error($ch);
-            curl_close($ch);
-            if ($body === false) {
-                throw new \RuntimeException('http get failed: ' . $error);
+            // Attempt 1: system defaults, or the passed $caFile.
+            $result = self::httpGetWithCa($url, $caFile, true);
+            if ($result[0] === true) {
+                return $result[1];
             }
 
-            return $body;
+            if (self::isSslError($result[1])) {
+                // Attempt 2: retry once with the bundled Mozilla CA bundle
+                // (file_exists-guarded: skip straight to the last resort if
+                // the bundle is somehow missing).
+                $bundledCa = __DIR__ . '/../res/cacert.pem';
+                if (\is_file($bundledCa)) {
+                    $result = self::httpGetWithCa($url, $bundledCa, true);
+                    if ($result[0] === true) {
+                        return $result[1];
+                    }
+
+                    if (!self::isSslError($result[1])) {
+                        // Attempt 2 failed for a non-certificate reason:
+                        // disabling verification cannot help, give up.
+                        throw new \RuntimeException('http get failed: ' . $result[1]);
+                    }
+                }
+
+                // Attempt 3: final resilience fallback - retry once with peer
+                // verification disabled. Acceptable for this test payload.
+                $result = self::httpGetWithCa($url, null, false);
+                if ($result[0] === true) {
+                    return $result[1];
+                }
+            }
+
+            throw new \RuntimeException('http get failed: ' . $result[1]);
         }
 
         $body = @file_get_contents($url);
@@ -298,6 +333,55 @@ class ChuckNorrisPayload
         }
 
         return $body;
+    }
+
+    /**
+     * One curl GET attempt with explicit CA settings. Returns
+     * array(true, body) on success or array(false, error) on failure.
+     *
+     * @param string      $url
+     * @param string|null $caInfo     CURLOPT_CAINFO path, or null to use
+     *                                the system defaults.
+     * @param bool        $verifyPeer Whether to verify the SSL peer.
+     * @return array
+     */
+    private static function httpGetWithCa($url, $caInfo, $verifyPeer)
+    {
+        $ch = curl_init($url);
+        $options = array(
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => 60,
+            CURLOPT_SSL_VERIFYPEER => $verifyPeer,
+        );
+        if ($caInfo !== null) {
+            $options[CURLOPT_CAINFO] = $caInfo;
+        }
+        curl_setopt_array($ch, $options);
+        $body = curl_exec($ch);
+        $error = curl_error($ch);
+        curl_close($ch);
+
+        if ($body === false) {
+            return array(false, $error);
+        }
+
+        return array(true, $body);
+    }
+
+    /**
+     * Whether a curl error is an SSL/certificate verification failure (the
+     * curl errno 60/61/77/83 family shows up as an error string mentioning
+     * 'SSL' or 'certificate'), i.e. whether the resilient retry chain with
+     * the bundled CA bundle should kick in.
+     *
+     * @param string $error
+     * @return bool
+     */
+    private static function isSslError($error)
+    {
+        return strpos($error, 'SSL') !== false || strpos($error, 'certificate') !== false;
     }
 
     /**
